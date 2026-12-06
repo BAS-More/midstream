@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ComparisonAlgorithm","TemporalError"],"struct":["CacheStats","ComparisonResult","Pattern","Sequence","SimilarityMatch","TemporalComparator","TemporalElement"]};

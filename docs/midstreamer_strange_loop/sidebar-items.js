@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["StrangeLoopError"],"struct":["MetaKnowledge","MetaLearningSummary","MetaLevel","ModificationRule","SafetyConstraint","StrangeLoop","StrangeLoopConfig"],"trait":["MetaLearner"]};

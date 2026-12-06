@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Cmd"],"fn":["main","run_ci","run_deny","run_install","run_publish_check","run_wasm"],"struct":["Xtask"]};
