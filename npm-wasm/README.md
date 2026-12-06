@@ -65,6 +65,9 @@ npm install midstreamer
 npm install midstreamer agentdb
 ```
 
+Requires Node.js 20 or later. Working on this package itself (`npm run dev` with
+webpack-dev-server 6) requires Node.js 22.15 or later.
+
 ## Quick Start - CLI
 
 ```bash
