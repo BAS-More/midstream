@@ -58,8 +58,8 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste via nalgebra->simba; nalgebra audit" },
     # ------------------------------------------------------------------
     # chrono 0.4.44 unmaintained (RUSTSEC-2026-0543). No patched release and
-    # no vulnerability reported; used directly by the workspace,
-    # nanosecond-scheduler and AIMDS (~85 call sites). Owner accepted a
+    # no vulnerability reported; used directly by the root crate and the
+    # AIMDS workspace (85 references). Owner accepted a
     # time-bounded waiver on 2026-12-06 pending a jiff/time migration.
     # Follow-up: ADR-0041 (docs/adr/0041-chrono-migration.md).
     # Expiry: 2027-03-06.
