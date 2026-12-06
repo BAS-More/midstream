@@ -61,8 +61,9 @@ ignore = [
     # no vulnerability reported; used directly by the workspace,
     # nanosecond-scheduler and AIMDS (~85 call sites). Owner accepted a
     # time-bounded waiver on 2026-12-06 pending a jiff/time migration.
+    # Follow-up: ADR-0041 (docs/adr/0041-chrono-migration.md).
     # Expiry: 2027-03-06.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migrate to jiff/time before 2027-03-06" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; ADR-0041 migrates to jiff/time before 2027-03-06" },
 ]
 
 # --------------------------------------------------------------------------

@@ -90,6 +90,7 @@ that *supersedes* the old one (the old file stays, with its Status updated).
 | 0038 | [Fuzz + property tests for the parsing/streaming surface](0038-fuzz-and-property-tests.md) | Accepted (#58–#67) |
 | 0039 | [Governance: CONTRIBUTING, CoC, SECURITY, CODEOWNERS](0039-governance.md) | Accepted (#12) |
 | 0040 | [Web dashboard: deferred behind a stable event stream](0040-web-dashboard-deferred.md) | Proposed (deferred) |
+| 0041 | [Replace unmaintained chrono before its audit waiver expires](0041-chrono-migration.md) | Proposed |
 
 ADRs 0041+ will be added as further iterations of `/loop deep review and
 optimization of midstream` surface additional concrete decisions
