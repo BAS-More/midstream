@@ -14,7 +14,7 @@ use midstreamer_attractor::{AttractorAnalyzer, PhasePoint};
 use midstreamer_neural_solver::TemporalNeuralSolver;
 use midstreamer_temporal_compare::TemporalComparator;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -160,13 +160,20 @@ impl Default for StrangeLoopConfig {
     }
 }
 
+#[derive(Default)]
+struct LevelHistory {
+    knowledge: Vec<MetaKnowledge>,
+    // Each stored entry contributes once, regardless of its original input frequency.
+    counts: BTreeMap<String, usize>,
+    iterations: u64,
+}
+
 /// The main strange loop structure
 pub struct StrangeLoop {
     config: StrangeLoopConfig,
-    meta_knowledge: Arc<DashMap<MetaLevel, Vec<MetaKnowledge>>>,
+    meta_knowledge: Arc<DashMap<MetaLevel, LevelHistory>>,
     safety_constraints: Vec<SafetyConstraint>,
     modification_rules: Vec<ModificationRule>,
-    learning_iterations: Arc<DashMap<MetaLevel, u64>>,
     modification_count: usize,
     safety_violations: usize,
 
@@ -189,7 +196,6 @@ impl StrangeLoop {
                 SafetyConstraint::eventually_terminates(),
             ],
             modification_rules: Vec::new(),
-            learning_iterations: Arc::new(DashMap::new()),
             modification_count: 0,
             safety_violations: 0,
             temporal_comparator: TemporalComparator::new(1000, 10000),
@@ -208,82 +214,55 @@ impl StrangeLoop {
             return Err(StrangeLoopError::MaxDepthExceeded(level.level()));
         }
 
-        // Increment learning iterations
-        self.learning_iterations
-            .entry(level)
-            .and_modify(|v| *v += 1)
-            .or_insert(1);
+        let mut counts = BTreeMap::new();
+        for item in data {
+            *counts.entry(item.as_str()).or_default() += 1;
+        }
+        let patterns = Self::extract_patterns(level, &counts, data.len());
 
-        // Extract patterns from data
-        let patterns = self.extract_patterns(level, data)?;
+        // Return only the requested level's batch. Move subsequent batches into
+        // history, using the full accumulated distribution for each next level.
+        let mut current = level;
+        let mut batch = patterns.clone();
+        loop {
+            let mut history = self.meta_knowledge.entry(current).or_default();
+            history.iterations += 1;
+            for entry in &batch {
+                if let Some(count) = history.counts.get_mut(&entry.pattern) {
+                    *count += 1;
+                } else {
+                    history.counts.insert(entry.pattern.clone(), 1);
+                }
+            }
+            history.knowledge.extend(batch);
 
-        // Store meta-knowledge
-        self.meta_knowledge
-            .entry(level)
-            .or_default()
-            .extend(patterns.clone());
-
-        // If not at max depth, meta-learn from this level
-        if level.level() < self.config.max_meta_depth {
-            self.meta_learn_from_level(level)?;
+            if current.level() == self.config.max_meta_depth {
+                break;
+            }
+            current = current.next();
+            batch = Self::extract_patterns(current, &history.counts, history.knowledge.len());
         }
 
         Ok(patterns)
     }
 
-    /// Meta-learn from a lower level
-    fn meta_learn_from_level(&mut self, level: MetaLevel) -> Result<(), StrangeLoopError> {
-        // Get knowledge from this level
-        let knowledge = if let Some(k) = self.meta_knowledge.get(&level) {
-            k.clone()
-        } else {
-            return Ok(()); // No knowledge to learn from
-        };
-
-        // Extract meta-patterns
-        let meta_patterns: Vec<String> = knowledge.iter().map(|k| k.pattern.clone()).collect();
-
-        // Learn at next level
-        let next_level = level.next();
-        let _meta_knowledge = self.learn_at_level(next_level, &meta_patterns)?;
-
-        Ok(())
-    }
-
-    /// Extract patterns from data
+    // Sorted keys give the same first 100 unique strings as sorting and
+    // deduplicating the expanded input. The denominator includes every item.
     fn extract_patterns(
-        &self,
         level: MetaLevel,
-        data: &[String],
-    ) -> Result<Vec<MetaKnowledge>, StrangeLoopError> {
-        let mut patterns = Vec::new();
-
-        // Every data item becomes a pattern, regardless of frequency.
-        // Recurring items receive a higher confidence score.
-        for item in data.iter() {
-            let frequency = data.iter().filter(|d| *d == item).count();
-            // Confidence: 0.5 baseline + up to 0.5 bonus for repetition
-            // (clamped to 1.0).
-            let confidence = (0.5
-                + 0.5 * (frequency.saturating_sub(1) as f64 / data.len().max(1) as f64))
-                .min(1.0);
-            patterns.push(MetaKnowledge::new(level, item.clone(), confidence));
-        }
-
-        // Deduplicate by pattern string — keep the entry with highest confidence.
-        patterns.sort_by(|a, b| {
-            a.pattern.cmp(&b.pattern).then_with(|| {
-                b.confidence
-                    .partial_cmp(&a.confidence)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+        counts: &BTreeMap<impl AsRef<str>, usize>,
+        total: usize,
+    ) -> Vec<MetaKnowledge> {
+        counts
+            .iter()
+            .take(100)
+            .map(|(pattern, &frequency)| {
+                let confidence = (0.5
+                    + 0.5 * (frequency.saturating_sub(1) as f64 / total.max(1) as f64))
+                    .min(1.0);
+                MetaKnowledge::new(level, pattern.as_ref().to_owned(), confidence)
             })
-        });
-        patterns.dedup_by(|a, b| a.pattern == b.pattern);
-
-        // Limit number of patterns
-        patterns.truncate(100);
-
-        Ok(patterns)
+            .collect()
     }
 
     /// Apply self-modification with safety checks
@@ -337,7 +316,7 @@ impl StrangeLoop {
     pub fn get_knowledge_at_level(&self, level: MetaLevel) -> Vec<MetaKnowledge> {
         self.meta_knowledge
             .get(&level)
-            .map(|k| k.clone())
+            .map(|history| history.knowledge.clone())
             .unwrap_or_default()
     }
 
@@ -345,7 +324,7 @@ impl StrangeLoop {
     pub fn get_all_knowledge(&self) -> HashMap<MetaLevel, Vec<MetaKnowledge>> {
         let mut result = HashMap::new();
         for entry in self.meta_knowledge.iter() {
-            result.insert(*entry.key(), entry.value().clone());
+            result.insert(*entry.key(), entry.value().knowledge.clone());
         }
         result
     }
@@ -355,7 +334,7 @@ impl StrangeLoop {
         let total_knowledge: usize = self
             .meta_knowledge
             .iter()
-            .map(|entry| entry.value().len())
+            .map(|entry| entry.value().knowledge.len())
             .sum();
 
         MetaLearningSummary {
@@ -364,9 +343,9 @@ impl StrangeLoop {
             total_modifications: self.modification_count,
             safety_violations: self.safety_violations,
             learning_iterations: self
-                .learning_iterations
+                .meta_knowledge
                 .iter()
-                .map(|entry| *entry.value())
+                .map(|entry| entry.value().iterations)
                 .sum(),
         }
     }
@@ -374,7 +353,6 @@ impl StrangeLoop {
     /// Reset the strange loop
     pub fn reset(&mut self) {
         self.meta_knowledge.clear();
-        self.learning_iterations.clear();
         self.modification_rules.clear();
         self.modification_count = 0;
         self.safety_violations = 0;
@@ -453,6 +431,121 @@ mod tests {
     }
 
     #[test]
+    fn confidence_uses_input_then_each_levels_stored_history() -> Result<(), StrangeLoopError> {
+        let mut learner = StrangeLoop::new(StrangeLoopConfig {
+            max_meta_depth: 2,
+            ..Default::default()
+        });
+        let first =
+            learner.learn_at_level(MetaLevel(0), &["b", "a", "a", "a"].map(String::from))?;
+        let second = learner.learn_at_level(MetaLevel(0), &["b", "c", "b"].map(String::from))?;
+        assert_eq!(first[0].confidence, 0.75);
+        assert_eq!(second[0].confidence, 0.5 + 0.5 * (1.0 / 3.0));
+
+        // Empty input still propagates all previously stored knowledge.
+        assert!(learner.learn_at_level(MetaLevel(0), &[])?.is_empty());
+        let all = learner.get_all_knowledge();
+        let scores = |level| {
+            all[&MetaLevel(level)]
+                .iter()
+                .map(|k| {
+                    assert_eq!(k.level, MetaLevel(level));
+                    (k.pattern.as_str(), k.confidence)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            scores(0),
+            [
+                ("a", 0.75),
+                ("b", 0.5),
+                ("b", second[0].confidence),
+                ("c", 0.5)
+            ]
+        );
+        assert_eq!(
+            scores(1),
+            [
+                ("a", 0.5),
+                ("b", 0.5),
+                ("a", 0.5),
+                ("b", 0.625),
+                ("c", 0.5),
+                ("a", 0.5),
+                ("b", 0.625),
+                ("c", 0.5),
+            ]
+        );
+        assert_eq!(
+            scores(2),
+            [
+                ("a", 0.5),
+                ("b", 0.5),
+                ("a", 0.6),
+                ("b", 0.6),
+                ("c", 0.5),
+                ("a", 0.625),
+                ("b", 0.625),
+                ("c", 0.5625),
+            ]
+        );
+        let summary = learner.get_summary();
+        assert_eq!(summary.total_knowledge, 20);
+        assert_eq!(summary.learning_iterations, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn alphabetical_cap_applies_per_batch_without_capping_history() -> Result<(), StrangeLoopError>
+    {
+        let mut learner = StrangeLoop::default();
+        let mut input: Vec<_> = (0..105).rev().map(|i| format!("p{i:03}")).collect();
+        input.extend(["p000".to_string(), "p104".to_string()]);
+        let first = learner.learn_at_level(MetaLevel::base(), &input)?;
+        assert_eq!(first.len(), 100);
+        for (i, item) in first.iter().enumerate() {
+            assert_eq!(item.pattern, format!("p{i:03}"));
+        }
+        assert_eq!(first[0].confidence, 0.5 + 0.5 * (1.0 / 107.0));
+
+        learner.learn_at_level(MetaLevel::base(), &["a".into(), "p000".into()])?;
+        let base = learner.get_knowledge_at_level(MetaLevel::base());
+        assert_eq!(base.len(), 102);
+        assert_eq!(base[99].pattern, "p099");
+        let next = learner.get_knowledge_at_level(MetaLevel(1));
+        assert_eq!(next.len(), 200);
+        assert_eq!(next[100].pattern, "a");
+        assert_eq!(next[101].pattern, "p000");
+        assert_eq!(next[101].confidence, 0.5 + 0.5 * (1.0 / 102.0));
+        assert_eq!(next[199].pattern, "p098");
+        Ok(())
+    }
+
+    #[test]
+    fn deep_learning_starts_at_requested_level_without_recursion() -> Result<(), StrangeLoopError> {
+        let mut learner = StrangeLoop::new(StrangeLoopConfig {
+            max_meta_depth: 4096,
+            ..Default::default()
+        });
+        let batch = learner.learn_at_level(MetaLevel(1), &["x".into()])?;
+        assert_eq!(batch[0].level, MetaLevel(1));
+        assert!(learner.get_knowledge_at_level(MetaLevel::base()).is_empty());
+        assert_eq!(
+            learner.get_knowledge_at_level(MetaLevel(4096))[0].pattern,
+            "x"
+        );
+        assert!(matches!(
+            learner.learn_at_level(MetaLevel(4097), &[]),
+            Err(StrangeLoopError::MaxDepthExceeded(4097))
+        ));
+        let summary = learner.get_summary();
+        assert_eq!(summary.total_levels, 4096);
+        assert_eq!(summary.total_knowledge, 4096);
+        assert_eq!(summary.learning_iterations, 4096);
+        Ok(())
+    }
+
+    #[test]
     fn test_max_depth_exceeded() {
         let mut strange_loop = StrangeLoop::default();
 
@@ -485,7 +578,9 @@ mod tests {
         let mut strange_loop = StrangeLoop::default();
 
         let data = vec!["pattern1".to_string(), "pattern2".to_string()];
-        let _ = strange_loop.learn_at_level(MetaLevel::base(), &data);
+        strange_loop
+            .learn_at_level(MetaLevel::base(), &data)
+            .expect("valid base level");
 
         let summary = strange_loop.get_summary();
         assert!(summary.total_knowledge > 0);
@@ -497,12 +592,27 @@ mod tests {
         let mut strange_loop = StrangeLoop::default();
 
         let data = vec!["pattern1".to_string()];
-        let _ = strange_loop.learn_at_level(MetaLevel::base(), &data);
+        strange_loop
+            .learn_at_level(MetaLevel::base(), &data)
+            .expect("valid base level");
 
         strange_loop.reset();
 
         let summary = strange_loop.get_summary();
         assert_eq!(summary.total_knowledge, 0);
         assert_eq!(summary.total_modifications, 0);
+        assert_eq!(summary.total_levels, 0);
+        assert_eq!(summary.learning_iterations, 0);
+        assert!(strange_loop.get_all_knowledge().is_empty());
+
+        strange_loop
+            .learn_at_level(MetaLevel::base(), &["fresh".into()])
+            .expect("valid base level");
+        for level in 0..=3 {
+            let history = strange_loop.get_knowledge_at_level(MetaLevel(level));
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].pattern, "fresh");
+            assert_eq!(history[0].confidence, 0.5);
+        }
     }
 }

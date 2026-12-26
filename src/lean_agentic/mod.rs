@@ -48,7 +48,7 @@ pub use attractor::{
     AttractorAnalyzer, AttractorInfo, AttractorType, BehaviorAttractorAnalyzer, BehaviorSummary,
     PhasePoint, Trajectory,
 };
-pub use knowledge::{Entity, KnowledgeGraph, Relation, TheoremStore};
+pub use knowledge::{Entity, KnowledgeGraph, Relation};
 pub use learning::{AdaptationStrategy, OnlineModel, StreamLearner};
 pub use midstreamer_strange_loop::{
     MetaKnowledge, MetaLearner, MetaLearningSummary, MetaLevel, ModificationRule, SafetyConstraint,
@@ -146,31 +146,54 @@ impl LeanAgenticSystem {
     ) -> Result<ProcessingResult, LeanAgenticError> {
         // 1. Update knowledge graph with new information
         let mut kg = self.knowledge.write().await;
-        let entities = kg.extract_entities(chunk).await?;
-        kg.update(entities).await?;
+        let entities = kg
+            .extract_entities(chunk)
+            .await
+            .map_err(LeanAgenticError::KnowledgeGraphError)?;
+        kg.update(entities)
+            .await
+            .map_err(LeanAgenticError::KnowledgeGraphError)?;
         drop(kg);
 
         // 2. Agent loop: Plan-Act-Observe-Learn
         let mut agent = self.agent_loop.write().await;
-        let plan = agent.plan(&context, chunk).await?;
-        let action = agent.select_action(&plan).await?;
+        let plan = agent
+            .plan(&context, chunk)
+            .await
+            .map_err(LeanAgenticError::PlanningError)?;
+        let action = agent
+            .select_action(&plan)
+            .await
+            .map_err(LeanAgenticError::PlanningError)?;
 
         // 3. Formal verification (if enabled)
         if self.config.enable_formal_verification {
             let reasoner = self.reasoner.read().await;
-            let proof = reasoner.verify_action(&action, &context).await?;
+            let proof = reasoner
+                .verify_action(&action, &context)
+                .await
+                .map_err(LeanAgenticError::VerificationError)?;
             if !proof.is_valid() {
                 return Err(LeanAgenticError::VerificationFailed(proof));
             }
         }
 
         // 4. Execute action
-        let observation = agent.execute(&action).await?;
+        let observation = agent
+            .execute(&action)
+            .await
+            .map_err(LeanAgenticError::ActionExecutionError)?;
 
         // 5. Online learning and adaptation
         let mut learner = self.learner.write().await;
-        let reward = agent.compute_reward(&observation).await?;
-        learner.update(&action, reward, chunk).await?;
+        let reward = agent
+            .compute_reward(&observation)
+            .await
+            .map_err(LeanAgenticError::LearningError)?;
+        learner
+            .update(&action, reward, chunk)
+            .await
+            .map_err(LeanAgenticError::LearningError)?;
 
         // 6. Learn from experience
         agent
@@ -179,7 +202,8 @@ impl LeanAgenticSystem {
                 observation: observation.clone(),
                 reward,
             })
-            .await?;
+            .await
+            .map_err(LeanAgenticError::LearningError)?;
 
         Ok(ProcessingResult {
             action,
@@ -230,6 +254,9 @@ pub enum LeanAgenticError {
     #[error("Formal verification failed: {0:?}")]
     VerificationFailed(Proof),
 
+    #[error("Formal verification could not complete: {0}")]
+    VerificationError(String),
+
     #[error("Planning error: {0}")]
     PlanningError(String),
 
@@ -252,10 +279,25 @@ mod tests {
         let config = LeanAgenticConfig::default();
         let system = LeanAgenticSystem::new(config);
 
-        let context = Context::default();
-        let chunk = "Hello, world!";
+        let mut context = Context::new("test_session".into());
+        context.add_message("Start the session".into());
+        let result = system
+            .process_stream_chunk("Hello, world!", context)
+            .await
+            .unwrap();
+        assert!(result.verified);
+    }
 
-        let result = system.process_stream_chunk(chunk, context).await;
-        assert!(result.is_ok());
+    #[tokio::test]
+    async fn test_empty_history_fails_closed() {
+        let system = LeanAgenticSystem::new(LeanAgenticConfig::default());
+        let result = system
+            .process_stream_chunk("Hello, world!", Context::default())
+            .await;
+        assert!(matches!(
+            result,
+            Err(LeanAgenticError::VerificationFailed(proof)) if !proof.is_valid()
+        ));
+        assert_eq!(system.get_stats().await.total_actions, 0);
     }
 }

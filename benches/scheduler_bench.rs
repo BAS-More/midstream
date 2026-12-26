@@ -1,457 +1,221 @@
-//! Comprehensive benchmarks for nanosecond-scheduler crate
-//!
-//! Benchmarks cover:
-//! - Schedule overhead (target: <100ns)
-//! - Task execution latency
-//! - Priority queue operations
-//! - Statistics calculation overhead
-//! - Multi-threaded scheduling
-//! - Batch operations
-//!
-//! Performance targets:
-//! - Schedule overhead: <100ns
-//! - Task execution: <1μs
-//! - Stats calculation: <10μs
-
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use midstreamer_scheduler::{
-    stats::SchedulerStats, NanoScheduler, ScheduleResult, Task, TaskPriority,
+//! Scheduling and execution through the workspace priority queue.
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
 };
-use std::sync::{Arc, Mutex};
+use midstreamer_scheduler::{Deadline, Priority, RealtimeScheduler};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-// ============================================================================
-// Test Task Generators
-// ============================================================================
+type Scheduler = RealtimeScheduler<u64>;
+const PRIORITIES: [Priority; 4] = [
+    Priority::Critical,
+    Priority::High,
+    Priority::Medium,
+    Priority::Low,
+];
 
-fn create_simple_task(id: u64) -> Task {
-    Task::new(
-        format!("task_{}", id),
-        Box::new(move || {
-            // Minimal work
-            black_box(id * 2);
-        }),
-        TaskPriority::Normal,
-    )
+fn enqueue(queue: &Scheduler, id: u64, priority: Priority) -> u64 {
+    queue
+        .schedule(black_box(id), Deadline::from_millis(1000), priority)
+        .expect("bounded queue")
 }
 
-fn create_compute_task(id: u64, iterations: u64) -> Task {
-    Task::new(
-        format!("compute_{}", id),
-        Box::new(move || {
-            let mut sum = 0u64;
-            for i in 0..iterations {
-                sum = sum.wrapping_add(i);
-            }
-            black_box(sum);
-        }),
-        TaskPriority::Normal,
-    )
+fn execute(queue: &Scheduler, iterations: u64) {
+    let task = queue.next_task().expect("scheduled task");
+    queue.execute_task(task, |id| {
+        let mut sum = id.wrapping_mul(2);
+        for i in 0..iterations {
+            sum = sum.wrapping_add(black_box(i));
+        }
+        black_box(sum);
+    });
 }
 
-fn create_io_task(id: u64, sleep_micros: u64) -> Task {
-    Task::new(
-        format!("io_{}", id),
-        Box::new(move || {
-            thread::sleep(Duration::from_micros(sleep_micros));
-            black_box(id);
-        }),
-        TaskPriority::Normal,
-    )
+fn run_batch(queue: &Scheduler, size: u64, iterations: u64) {
+    for id in 0..size {
+        enqueue(queue, id, Priority::Medium);
+    }
+    for _ in 0..size {
+        execute(queue, iterations);
+    }
 }
-
-fn create_priority_task(id: u64, priority: TaskPriority) -> Task {
-    Task::new(
-        format!("priority_{}", id),
-        Box::new(move || {
-            black_box(id);
-        }),
-        priority,
-    )
-}
-
-// ============================================================================
-// Schedule Overhead Benchmarks
-// ============================================================================
 
 fn bench_schedule_overhead(c: &mut Criterion) {
-    let mut group = c.benchmark_group("schedule_overhead");
+    let mut group = c.benchmark_group("enqueue");
     group.throughput(Throughput::Elements(1));
-
-    // Single task scheduling
     group.bench_function("single_task", |b| {
-        let mut scheduler = NanoScheduler::new(4);
-        let mut task_id = 0u64;
-
-        b.iter(|| {
-            task_id += 1;
-            let task = create_simple_task(task_id);
-            black_box(scheduler.schedule(black_box(task)))
-        });
-    });
-
-    // Batch scheduling
-    for batch_size in [10, 50, 100, 500].iter() {
-        group.throughput(Throughput::Elements(*batch_size as u64));
-        group.bench_with_input(
-            BenchmarkId::new("batch", batch_size),
-            batch_size,
-            |b, &size| {
-                let mut scheduler = NanoScheduler::new(4);
-                let mut task_id = 0u64;
-
-                b.iter(|| {
-                    let tasks: Vec<_> = (0..size)
-                        .map(|_| {
-                            task_id += 1;
-                            create_simple_task(task_id)
-                        })
-                        .collect();
-
-                    for task in tasks {
-                        black_box(scheduler.schedule(black_box(task)));
-                    }
-                });
-            },
+        b.iter_batched_ref(
+            Scheduler::default,
+            |q| enqueue(q, 1, Priority::Medium),
+            BatchSize::SmallInput,
         );
+    });
+    for size in [10, 50, 100, 500] {
+        group.throughput(Throughput::Elements(size));
+        group.bench_function(BenchmarkId::new("batch", size), |b| {
+            b.iter_batched_ref(
+                Scheduler::default,
+                |q| {
+                    for id in 0..size {
+                        black_box(enqueue(q, id, Priority::Medium));
+                    }
+                },
+                BatchSize::LargeInput,
+            );
+        });
     }
-
     group.finish();
 }
 
 fn bench_schedule_with_priorities(c: &mut Criterion) {
-    let mut group = c.benchmark_group("schedule_priorities");
-
-    let priorities = [
-        ("critical", TaskPriority::Critical),
-        ("high", TaskPriority::High),
-        ("normal", TaskPriority::Normal),
-        ("low", TaskPriority::Low),
-    ];
-
-    for (name, priority) in priorities.iter() {
-        group.bench_function(*name, |b| {
-            let mut scheduler = NanoScheduler::new(4);
-            let mut task_id = 0u64;
-
-            b.iter(|| {
-                task_id += 1;
-                let task = create_priority_task(task_id, *priority);
-                black_box(scheduler.schedule(black_box(task)))
-            });
+    let mut group = c.benchmark_group("enqueue_priority");
+    for (name, priority) in ["critical", "high", "medium", "low"]
+        .into_iter()
+        .zip(PRIORITIES)
+    {
+        group.bench_function(name, |b| {
+            b.iter_batched_ref(
+                Scheduler::default,
+                |q| enqueue(q, 1, priority),
+                BatchSize::SmallInput,
+            );
         });
     }
-
     group.finish();
 }
 
-// ============================================================================
-// Task Execution Latency Benchmarks
-// ============================================================================
-
 fn bench_execution_latency(c: &mut Criterion) {
-    let mut group = c.benchmark_group("execution_latency");
-
-    // Minimal work
-    group.bench_function("minimal_work", |b| {
-        let mut scheduler = NanoScheduler::new(4);
-
-        b.iter(|| {
-            let task = create_simple_task(1);
-            scheduler.schedule(task);
-            scheduler.run_once();
+    let mut group = c.benchmark_group("enqueue_and_execute");
+    for (name, iterations) in [
+        ("minimal_work", 0),
+        ("light_compute", 100),
+        ("medium_compute", 1000),
+        ("heavy_compute", 10000),
+    ] {
+        group.bench_function(name, |b| {
+            let queue = Scheduler::default();
+            b.iter(|| {
+                enqueue(&queue, 1, Priority::Medium);
+                execute(&queue, iterations);
+            });
         });
-    });
-
-    // Light compute
-    group.bench_function("light_compute", |b| {
-        let mut scheduler = NanoScheduler::new(4);
-
-        b.iter(|| {
-            let task = create_compute_task(1, 100);
-            scheduler.schedule(task);
-            scheduler.run_once();
-        });
-    });
-
-    // Medium compute
-    group.bench_function("medium_compute", |b| {
-        let mut scheduler = NanoScheduler::new(4);
-
-        b.iter(|| {
-            let task = create_compute_task(1, 1000);
-            scheduler.schedule(task);
-            scheduler.run_once();
-        });
-    });
-
-    // Heavy compute
-    group.bench_function("heavy_compute", |b| {
-        let mut scheduler = NanoScheduler::new(4);
-
-        b.iter(|| {
-            let task = create_compute_task(1, 10000);
-            scheduler.schedule(task);
-            scheduler.run_once();
-        });
-    });
-
+    }
     group.finish();
 }
 
 fn bench_execution_throughput(c: &mut Criterion) {
     let mut group = c.benchmark_group("execution_throughput");
-
-    for num_tasks in [10, 50, 100, 500, 1000].iter() {
-        group.throughput(Throughput::Elements(*num_tasks as u64));
-        group.bench_with_input(
-            BenchmarkId::new("tasks", num_tasks),
-            num_tasks,
-            |b, &size| {
-                b.iter(|| {
-                    let mut scheduler = NanoScheduler::new(4);
-
-                    for i in 0..size {
-                        let task = create_simple_task(i as u64);
-                        scheduler.schedule(task);
-                    }
-
-                    while scheduler.has_pending_tasks() {
-                        scheduler.run_once();
-                    }
-                });
-            },
-        );
+    for size in [10, 50, 100, 500, 1000] {
+        group.throughput(Throughput::Elements(size));
+        group.bench_function(BenchmarkId::new("tasks", size), |b| {
+            b.iter(|| run_batch(&Scheduler::default(), size, 0));
+        });
     }
-
     group.finish();
 }
-
-// ============================================================================
-// Priority Queue Benchmarks
-// ============================================================================
 
 fn bench_priority_queue_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("priority_queue");
-
-    // Push operations
-    group.bench_function("push_operations", |b| {
-        let mut scheduler = NanoScheduler::new(4);
-        let mut task_id = 0u64;
-
-        b.iter(|| {
-            task_id += 1;
-            let priority = match task_id % 4 {
-                0 => TaskPriority::Critical,
-                1 => TaskPriority::High,
-                2 => TaskPriority::Normal,
-                _ => TaskPriority::Low,
-            };
-            let task = create_priority_task(task_id, priority);
-            black_box(scheduler.schedule(black_box(task)))
-        });
+    let fill = |queue: &Scheduler| {
+        for id in 0..100 {
+            enqueue(queue, id, PRIORITIES[id as usize % 4]);
+        }
+    };
+    group.bench_function("push_100", |b| {
+        b.iter_batched_ref(Scheduler::default, |q| fill(q), BatchSize::LargeInput);
     });
-
-    // Pop operations
     group.bench_function("pop_operations", |b| {
         b.iter(|| {
-            let mut scheduler = NanoScheduler::new(4);
-
-            // Fill queue
-            for i in 0..100 {
-                let priority = match i % 4 {
-                    0 => TaskPriority::Critical,
-                    1 => TaskPriority::High,
-                    2 => TaskPriority::Normal,
-                    _ => TaskPriority::Low,
-                };
-                let task = create_priority_task(i, priority);
-                scheduler.schedule(task);
-            }
-
-            // Pop all
-            while scheduler.has_pending_tasks() {
-                black_box(scheduler.run_once());
+            let queue = Scheduler::default();
+            fill(&queue);
+            for _ in 0..100 {
+                execute(&queue, 0);
             }
         });
     });
-
-    // Mixed operations
-    group.bench_function("mixed_operations", |b| {
-        let mut scheduler = NanoScheduler::new(4);
-        let mut task_id = 0u64;
-
-        b.iter(|| {
-            task_id += 1;
-
-            // Interleave push and pop
-            if task_id % 3 == 0 {
-                scheduler.run_once();
-            } else {
-                let priority = match task_id % 4 {
-                    0 => TaskPriority::Critical,
-                    1 => TaskPriority::High,
-                    2 => TaskPriority::Normal,
-                    _ => TaskPriority::Low,
-                };
-                let task = create_priority_task(task_id, priority);
-                black_box(scheduler.schedule(task));
-            }
-        });
+    group.bench_function("mixed_100", |b| {
+        b.iter_batched_ref(
+            Scheduler::default,
+            |q| {
+                for id in 0..100 {
+                    if id % 3 == 2 {
+                        execute(q, 0);
+                    } else {
+                        enqueue(q, id, PRIORITIES[id as usize % 4]);
+                    }
+                }
+            },
+            BatchSize::LargeInput,
+        );
     });
-
     group.finish();
 }
-
-// ============================================================================
-// Statistics Calculation Benchmarks
-// ============================================================================
 
 fn bench_statistics_overhead(c: &mut Criterion) {
     let mut group = c.benchmark_group("statistics");
-
-    // Stats collection overhead
+    let history = |size| {
+        let queue = Scheduler::default();
+        run_batch(&queue, size, 100);
+        assert_eq!(queue.stats().completed_tasks, size);
+        queue
+    };
     group.bench_function("stats_collection", |b| {
-        let mut scheduler = NanoScheduler::new(4);
-
-        // Generate some history
-        for i in 0..100 {
-            let task = create_compute_task(i, 100);
-            scheduler.schedule(task);
-        }
-
-        while scheduler.has_pending_tasks() {
-            scheduler.run_once();
-        }
-
-        b.iter(|| black_box(scheduler.get_stats()));
+        let queue = history(100);
+        b.iter(|| queue.stats());
     });
-
-    // Stats calculation with varying history sizes
-    for history_size in [10, 50, 100, 500, 1000].iter() {
-        group.bench_with_input(
-            BenchmarkId::new("history", history_size),
-            history_size,
-            |b, &size| {
-                let mut scheduler = NanoScheduler::new(4);
-
-                for i in 0..size {
-                    let task = create_compute_task(i as u64, 100);
-                    scheduler.schedule(task);
-                }
-
-                while scheduler.has_pending_tasks() {
-                    scheduler.run_once();
-                }
-
-                b.iter(|| black_box(scheduler.get_stats()));
-            },
-        );
+    for size in [10, 50, 100, 500, 1000] {
+        group.bench_function(BenchmarkId::new("history", size), |b| {
+            let queue = history(size);
+            b.iter(|| queue.stats());
+        });
     }
-
     group.finish();
 }
 
-// ============================================================================
-// Multi-threaded Scheduling Benchmarks
-// ============================================================================
+fn produce(queue: &Scheduler, threads: u64, count: u64, yield_each: bool) {
+    thread::scope(|scope| {
+        for worker in 0..threads {
+            scope.spawn(move || {
+                for i in 0..count {
+                    enqueue(queue, worker * count + i, Priority::Medium);
+                    if yield_each {
+                        thread::yield_now();
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(queue.queue_size() as u64, threads * count);
+}
 
 fn bench_multithreaded_scheduling(c: &mut Criterion) {
-    let mut group = c.benchmark_group("multithreaded");
-
-    for num_threads in [1, 2, 4, 8].iter() {
-        group.bench_with_input(
-            BenchmarkId::new("threads", num_threads),
-            num_threads,
-            |b, &threads| {
-                b.iter(|| {
-                    let scheduler = Arc::new(Mutex::new(NanoScheduler::new(threads)));
-                    let mut handles = vec![];
-
-                    for thread_id in 0..threads {
-                        let scheduler = Arc::clone(&scheduler);
-                        let handle = thread::spawn(move || {
-                            for i in 0..100 {
-                                let task = create_compute_task(thread_id as u64 * 100 + i, 100);
-                                scheduler.lock().unwrap().schedule(task);
-                            }
-                        });
-                        handles.push(handle);
-                    }
-
-                    for handle in handles {
-                        handle.join().unwrap();
-                    }
-
-                    let mut scheduler = scheduler.lock().unwrap();
-                    while scheduler.has_pending_tasks() {
-                        scheduler.run_once();
-                    }
-                });
-            },
-        );
+    let mut group = c.benchmark_group("shared_scheduler");
+    for threads in [1, 2, 4, 8] {
+        group.bench_function(BenchmarkId::new("threads", threads), |b| {
+            b.iter(|| {
+                let queue = Scheduler::default();
+                produce(&queue, threads, 100, false);
+                for _ in 0..threads * 100 {
+                    execute(&queue, 100);
+                }
+            });
+        });
     }
-
     group.finish();
 }
 
 fn bench_contention_scenarios(c: &mut Criterion) {
-    let mut group = c.benchmark_group("contention");
-
-    // High contention
-    group.bench_function("high_contention", |b| {
-        b.iter(|| {
-            let scheduler = Arc::new(Mutex::new(NanoScheduler::new(4)));
-            let mut handles = vec![];
-
-            for _ in 0..8 {
-                let scheduler = Arc::clone(&scheduler);
-                let handle = thread::spawn(move || {
-                    for i in 0..50 {
-                        let task = create_simple_task(i);
-                        scheduler.lock().unwrap().schedule(task);
-                        thread::yield_now();
-                    }
-                });
-                handles.push(handle);
-            }
-
-            for handle in handles {
-                handle.join().unwrap();
-            }
+    let mut group = c.benchmark_group("shared_contention");
+    for (name, threads, count, yield_each) in [
+        ("high_contention", 8, 50, true),
+        ("low_contention", 2, 200, false),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| produce(&Scheduler::default(), threads, count, yield_each));
         });
-    });
-
-    // Low contention
-    group.bench_function("low_contention", |b| {
-        b.iter(|| {
-            let scheduler = Arc::new(Mutex::new(NanoScheduler::new(4)));
-            let mut handles = vec![];
-
-            for _ in 0..2 {
-                let scheduler = Arc::clone(&scheduler);
-                let handle = thread::spawn(move || {
-                    for i in 0..200 {
-                        let task = create_simple_task(i);
-                        scheduler.lock().unwrap().schedule(task);
-                    }
-                });
-                handles.push(handle);
-            }
-
-            for handle in handles {
-                handle.join().unwrap();
-            }
-        });
-    });
-
+    }
     group.finish();
 }
-
-// ============================================================================
-// Criterion Configuration
-// ============================================================================
 
 criterion_group! {
     name = overhead_benches;

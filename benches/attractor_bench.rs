@@ -1,28 +1,7 @@
-//! Comprehensive benchmarks for temporal-attractor-studio crate
-//!
-//! Benchmarks cover:
-//! - Phase space embedding (target: <20ms)
-//! - Lyapunov exponent calculation (target: <500ms)
-//! - Attractor detection (target: <100ms)
-//! - Trajectory analysis
-//! - Dimension estimation
-//! - Chaos detection
-//!
-//! Performance targets:
-//! - Phase space: <20ms for n=1000
-//! - Lyapunov: <500ms
-//! - Detection: <100ms
-
+//! Phase-space workloads using the published analyzer and trajectory types.
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use midstreamer_attractor::{
-    detection::detect_attractor_type, dimension::estimate_correlation_dimension,
-    embedding::reconstruct_phase_space, lyapunov::calculate_lyapunov_exponent, AttractorStudio,
-    AttractorType, PhaseSpace, Trajectory,
-};
-
-// ============================================================================
-// Test Signal Generators
-// ============================================================================
+use midstreamer_attractor::{AttractorAnalyzer, PhasePoint, Trajectory};
+use nalgebra::{DMatrix, Vector3};
 
 fn generate_lorenz_attractor(n: usize) -> Vec<(f64, f64, f64)> {
     let dt = 0.01;
@@ -108,331 +87,201 @@ fn generate_time_series(n: usize, pattern: &str) -> Vec<f64> {
     }
 }
 
-// ============================================================================
-// Phase Space Embedding Benchmarks
-// ============================================================================
+// Feed complete delay windows to the canonical trajectory, without padding.
+fn embed(data: &[f64], dimension: usize, delay: usize) -> Trajectory {
+    let width = 1 + (dimension - 1) * delay;
+    let mut trajectory = Trajectory::new(data.len());
+    for (i, window) in data.windows(width).enumerate() {
+        let coordinates = window.iter().step_by(delay).copied().collect();
+        trajectory.push(PhasePoint::new(coordinates, i as u64));
+    }
+    trajectory
+}
+
+fn trajectory_3d(points: Vec<(f64, f64, f64)>) -> Trajectory {
+    let mut trajectory = Trajectory::new(points.len());
+    for (i, (x, y, z)) in points.into_iter().enumerate() {
+        trajectory.push(PhasePoint::new(vec![x, y, z], i as u64));
+    }
+    trajectory
+}
+
+fn analyzer(trajectory: Trajectory) -> AttractorAnalyzer {
+    let mut analyzer = AttractorAnalyzer::new(trajectory.points[0].dimension(), trajectory.len());
+    for point in trajectory.points {
+        analyzer.add_point(point).unwrap();
+    }
+    analyzer
+}
 
 fn bench_phase_space_embedding(c: &mut Criterion) {
     let mut group = c.benchmark_group("phase_space_embedding");
-
-    for size in [100, 500, 1000, 5000].iter() {
-        group.throughput(Throughput::Elements(*size as u64));
-
-        // Dimension 2
-        group.bench_with_input(BenchmarkId::new("dim2", size), size, |b, &n| {
-            let data = generate_time_series(n, "chaotic");
-            b.iter(|| {
-                black_box(reconstruct_phase_space(
-                    black_box(&data),
-                    black_box(2),
-                    black_box(1),
-                ))
+    for size in [100, 500, 1000, 5000] {
+        group.throughput(Throughput::Elements(size as u64));
+        let data = generate_time_series(size, "chaotic");
+        for dim in [2, 3, 5] {
+            group.bench_function(BenchmarkId::new(format!("dim{dim}"), size), |b| {
+                b.iter(|| embed(black_box(&data), dim, 1));
             });
-        });
-
-        // Dimension 3
-        group.bench_with_input(BenchmarkId::new("dim3", size), size, |b, &n| {
-            let data = generate_time_series(n, "chaotic");
-            b.iter(|| {
-                black_box(reconstruct_phase_space(
-                    black_box(&data),
-                    black_box(3),
-                    black_box(1),
-                ))
-            });
-        });
-
-        // Dimension 5
-        group.bench_with_input(BenchmarkId::new("dim5", size), size, |b, &n| {
-            let data = generate_time_series(n, "chaotic");
-            b.iter(|| {
-                black_box(reconstruct_phase_space(
-                    black_box(&data),
-                    black_box(5),
-                    black_box(1),
-                ))
-            });
-        });
+        }
     }
-
     group.finish();
 }
 
 fn bench_embedding_delays(c: &mut Criterion) {
     let mut group = c.benchmark_group("embedding_delays");
-
     let data = generate_time_series(1000, "chaotic");
-
-    for delay in [1, 5, 10, 20, 50].iter() {
-        group.bench_with_input(BenchmarkId::new("delay", delay), delay, |b, &d| {
-            b.iter(|| {
-                black_box(reconstruct_phase_space(
-                    black_box(&data),
-                    black_box(3),
-                    black_box(d),
-                ))
-            });
+    for delay in [1, 5, 10, 20, 50] {
+        group.bench_function(BenchmarkId::new("delay", delay), |b| {
+            b.iter(|| embed(black_box(&data), 3, delay));
         });
     }
-
     group.finish();
 }
-
-// ============================================================================
-// Lyapunov Exponent Benchmarks
-// ============================================================================
 
 fn bench_lyapunov_calculation(c: &mut Criterion) {
-    let mut group = c.benchmark_group("lyapunov_exponent");
-
-    // Different attractor types
-    group.bench_function("lorenz", |b| {
-        let points = generate_lorenz_attractor(1000);
-        let trajectory: Vec<f64> = points.iter().map(|(x, _, _)| *x).collect();
-
-        b.iter(|| {
-            black_box(calculate_lyapunov_exponent(
-                black_box(&trajectory),
-                black_box(3),
-                black_box(10),
-            ))
+    let mut group = c.benchmark_group("analysis_max_lyapunov");
+    let rossler = generate_rossler_attractor(1000)
+        .into_iter()
+        .map(|p| p.0)
+        .collect();
+    let mut measure = |id: BenchmarkId, data: Vec<f64>| {
+        let model = analyzer(embed(&data, 3, 10));
+        group.bench_function(id, |b| {
+            b.iter(|| model.analyze().unwrap().max_lyapunov_exponent().unwrap());
         });
-    });
-
-    group.bench_function("rossler", |b| {
-        let points = generate_rossler_attractor(1000);
-        let trajectory: Vec<f64> = points.iter().map(|(x, _, _)| *x).collect();
-
-        b.iter(|| {
-            black_box(calculate_lyapunov_exponent(
-                black_box(&trajectory),
-                black_box(3),
-                black_box(10),
-            ))
-        });
-    });
-
-    group.bench_function("periodic", |b| {
-        let trajectory = generate_time_series(1000, "periodic");
-
-        b.iter(|| {
-            black_box(calculate_lyapunov_exponent(
-                black_box(&trajectory),
-                black_box(3),
-                black_box(10),
-            ))
-        });
-    });
-
-    // Varying data sizes
-    for size in [500, 1000, 2000, 5000].iter() {
-        group.bench_with_input(BenchmarkId::new("size", size), size, |b, &n| {
-            let trajectory = generate_time_series(n, "chaotic");
-            b.iter(|| {
-                black_box(calculate_lyapunov_exponent(
-                    black_box(&trajectory),
-                    black_box(3),
-                    black_box(10),
-                ))
-            });
-        });
+    };
+    measure(
+        BenchmarkId::from_parameter("lorenz"),
+        generate_time_series(1000, "chaotic"),
+    );
+    measure(BenchmarkId::from_parameter("rossler"), rossler);
+    measure(
+        BenchmarkId::from_parameter("periodic"),
+        generate_time_series(1000, "periodic"),
+    );
+    for n in [500, 1000, 2000, 5000] {
+        measure(
+            BenchmarkId::new("size", n),
+            generate_time_series(n, "chaotic"),
+        );
     }
-
     group.finish();
 }
-
-// ============================================================================
-// Attractor Detection Benchmarks
-// ============================================================================
 
 fn bench_attractor_detection(c: &mut Criterion) {
     let mut group = c.benchmark_group("attractor_detection");
-
-    // Known attractors
-    group.bench_function("lorenz_detection", |b| {
-        let points = generate_lorenz_attractor(1000);
-
-        b.iter(|| black_box(detect_attractor_type(black_box(&points))));
-    });
-
-    group.bench_function("rossler_detection", |b| {
-        let points = generate_rossler_attractor(1000);
-
-        b.iter(|| black_box(detect_attractor_type(black_box(&points))));
-    });
-
-    // Different data sizes
-    for size in [100, 500, 1000, 2000].iter() {
-        group.bench_with_input(BenchmarkId::new("size", size), size, |b, &n| {
-            let points = generate_lorenz_attractor(n);
-            b.iter(|| black_box(detect_attractor_type(black_box(&points))));
-        });
+    let mut measure = |id: BenchmarkId, points| {
+        let model = analyzer(trajectory_3d(points));
+        group.bench_function(id, |b| b.iter(|| model.analyze().unwrap().attractor_type));
+    };
+    measure(
+        BenchmarkId::from_parameter("lorenz_detection"),
+        generate_lorenz_attractor(1000),
+    );
+    measure(
+        BenchmarkId::from_parameter("rossler_detection"),
+        generate_rossler_attractor(1000),
+    );
+    for n in [100, 500, 1000, 2000] {
+        measure(BenchmarkId::new("size", n), generate_lorenz_attractor(n));
     }
-
     group.finish();
 }
-
-// ============================================================================
-// Trajectory Analysis Benchmarks
-// ============================================================================
 
 fn bench_trajectory_analysis(c: &mut Criterion) {
     let mut group = c.benchmark_group("trajectory_analysis");
-
-    // Trajectory reconstruction
+    let data = generate_time_series(1000, "chaotic");
     group.bench_function("reconstruction", |b| {
-        let data = generate_time_series(1000, "chaotic");
+        b.iter(|| embed(black_box(&data), 3, 10))
+    });
 
+    group.bench_function("length_velocity_and_analysis", |b| {
+        let model = analyzer(trajectory_3d(generate_lorenz_attractor(1000)));
+        b.iter(|| model.get_trajectory_stats());
+    });
+    group.bench_function("last_point_10_neighbors", |b| {
+        let mut trajectory = trajectory_3d(generate_lorenz_attractor(1000));
+        let (last, earlier) = trajectory.points.make_contiguous().split_last().unwrap();
+        let target = Vector3::from_column_slice(&last.coordinates);
         b.iter(|| {
-            let phase_space = reconstruct_phase_space(&data, 3, 10);
-            black_box(Trajectory::from_phase_space(black_box(phase_space)))
+            let mut distances: Vec<_> = earlier
+                .iter()
+                .map(|point| {
+                    let v = Vector3::from_column_slice(&point.coordinates);
+                    ((v - target).norm_squared(), point.timestamp)
+                })
+                .collect();
+            distances.select_nth_unstable_by(10, |a, b| a.0.total_cmp(&b.0));
+            distances.truncate(10);
+            distances
         });
     });
-
-    // Distance calculations
-    group.bench_function("distances", |b| {
-        let points = generate_lorenz_attractor(1000);
-        let trajectory = Trajectory::from_points(points);
-
-        b.iter(|| black_box(trajectory.calculate_distances()));
-    });
-
-    // Nearest neighbors
-    group.bench_function("nearest_neighbors", |b| {
-        let points = generate_lorenz_attractor(1000);
-        let trajectory = Trajectory::from_points(points);
-
-        b.iter(|| black_box(trajectory.find_nearest_neighbors(black_box(10))));
-    });
-
     group.finish();
 }
 
-// ============================================================================
-// Dimension Estimation Benchmarks
-// ============================================================================
+// The analyzer reports configured dimension. Measure numerical rank of the
+// centered point cloud separately using nalgebra, never label it correlation dimension.
+fn spatial_rank(trajectory: &Trajectory) -> usize {
+    let mut points = DMatrix::from_fn(trajectory.len(), 3, |i, j| {
+        trajectory.points[i].coordinates[j]
+    });
+    let center = points.row_mean();
+    for mut row in points.row_iter_mut() {
+        row -= &center;
+    }
+    points.rank(1e-8)
+}
 
 fn bench_dimension_estimation(c: &mut Criterion) {
-    let mut group = c.benchmark_group("dimension_estimation");
-
-    // Correlation dimension
-    group.bench_function("correlation_dim_lorenz", |b| {
-        let points = generate_lorenz_attractor(1000);
-
-        b.iter(|| {
-            black_box(estimate_correlation_dimension(
-                black_box(&points),
-                black_box(20),
-            ))
-        });
-    });
-
-    group.bench_function("correlation_dim_henon", |b| {
-        let points = generate_henon_map(1000);
-        let points_3d: Vec<(f64, f64, f64)> = points.iter().map(|(x, y)| (*x, *y, 0.0)).collect();
-
-        b.iter(|| {
-            black_box(estimate_correlation_dimension(
-                black_box(&points_3d),
-                black_box(20),
-            ))
-        });
-    });
-
-    // Varying sample sizes
-    for size in [500, 1000, 2000].iter() {
-        group.bench_with_input(BenchmarkId::new("size", size), size, |b, &n| {
-            let points = generate_lorenz_attractor(n);
-            b.iter(|| {
-                black_box(estimate_correlation_dimension(
-                    black_box(&points),
-                    black_box(20),
-                ))
-            });
-        });
+    let mut group = c.benchmark_group("trajectory_svd_rank");
+    let mut measure = |id: BenchmarkId, points, expected| {
+        let trajectory = trajectory_3d(points);
+        assert_eq!(spatial_rank(&trajectory), expected);
+        group.bench_function(id, |b| b.iter(|| spatial_rank(black_box(&trajectory))));
+    };
+    measure(
+        BenchmarkId::from_parameter("lorenz"),
+        generate_lorenz_attractor(1000),
+        3,
+    );
+    let henon = generate_henon_map(1000)
+        .into_iter()
+        .map(|(x, y)| (x, y, 0.0))
+        .collect();
+    measure(BenchmarkId::from_parameter("henon"), henon, 2);
+    for n in [500, 1000, 2000] {
+        measure(BenchmarkId::new("size", n), generate_lorenz_attractor(n), 3);
     }
-
     group.finish();
 }
-
-// ============================================================================
-// Chaos Detection Benchmarks
-// ============================================================================
 
 fn bench_chaos_detection(c: &mut Criterion) {
-    let mut group = c.benchmark_group("chaos_detection");
-
-    // Chaotic signals
-    group.bench_function("chaotic_lorenz", |b| {
-        let points = generate_lorenz_attractor(1000);
-        let signal: Vec<f64> = points.iter().map(|(x, _, _)| *x).collect();
-
-        b.iter(|| {
-            let lyapunov = calculate_lyapunov_exponent(&signal, 3, 10);
-            black_box(lyapunov > 0.0)
-        });
-    });
-
-    // Periodic signals
-    group.bench_function("periodic", |b| {
-        let signal = generate_time_series(1000, "periodic");
-
-        b.iter(|| {
-            let lyapunov = calculate_lyapunov_exponent(&signal, 3, 10);
-            black_box(lyapunov > 0.0)
-        });
-    });
-
-    // Random signals
-    group.bench_function("random", |b| {
-        let signal = generate_time_series(1000, "random");
-
-        b.iter(|| {
-            let lyapunov = calculate_lyapunov_exponent(&signal, 3, 10);
-            black_box(lyapunov > 0.0)
-        });
-    });
-
+    let mut group = c.benchmark_group("analyzer_chaos_classification");
+    for (name, pattern) in [
+        ("chaotic_lorenz", "chaotic"),
+        ("periodic", "periodic"),
+        ("random", "random"),
+    ] {
+        let model = analyzer(embed(&generate_time_series(1000, pattern), 3, 10));
+        group.bench_function(name, |b| b.iter(|| model.analyze().unwrap().is_chaotic()));
+    }
     group.finish();
 }
-
-// ============================================================================
-// Complete Pipeline Benchmarks
-// ============================================================================
 
 fn bench_complete_analysis(c: &mut Criterion) {
     let mut group = c.benchmark_group("complete_analysis");
-
-    group.bench_function("full_pipeline", |b| {
+    group.bench_function("embed_rank_analyze", |b| {
         let data = generate_time_series(1000, "chaotic");
-
         b.iter(|| {
-            // Phase space reconstruction
-            let phase_space = reconstruct_phase_space(&data, 3, 10);
-
-            // Convert to 3D points for analysis
-            let points: Vec<(f64, f64, f64)> =
-                phase_space.iter().map(|p| (p[0], p[1], p[2])).collect();
-
-            // Attractor detection
-            let attractor_type = detect_attractor_type(&points);
-
-            // Lyapunov calculation
-            let lyapunov = calculate_lyapunov_exponent(&data, 3, 10);
-
-            // Dimension estimation
-            let dimension = estimate_correlation_dimension(&points, 20);
-
-            black_box((attractor_type, lyapunov, dimension))
+            let trajectory = embed(black_box(&data), 3, 10);
+            let rank = spatial_rank(&trajectory);
+            let info = analyzer(trajectory).analyze().unwrap();
+            (info, rank)
         });
     });
-
     group.finish();
 }
-
-// ============================================================================
-// Criterion Configuration
-// ============================================================================
 
 criterion_group! {
     name = embedding_benches;

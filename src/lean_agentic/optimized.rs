@@ -8,7 +8,7 @@
 //! - Batch processing
 
 use super::agent::Action;
-use super::types::*;
+use super::knowledge::EntityType;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;

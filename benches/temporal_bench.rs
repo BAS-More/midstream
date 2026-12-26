@@ -12,15 +12,40 @@
 //! - LCS n=100: <5ms
 //! - Edit distance n=100: <3ms
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use midstreamer_temporal_compare::{
-    dtw::dtw_distance, edit::edit_distance, lcs::longest_common_subsequence, CachedCompare,
-    TemporalCompare, TemporalData, TemporalPattern,
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, Bencher, BenchmarkId, Criterion,
+    Throughput,
 };
+use midstreamer_temporal_compare::{ComparisonAlgorithm, Sequence, TemporalComparator};
 
-// ============================================================================
-// Test Data Generation
-// ============================================================================
+fn sequence<T>(values: impl IntoIterator<Item = T>) -> Sequence<T> {
+    let mut seq = Sequence::new();
+    for (i, value) in values.into_iter().enumerate() {
+        seq.push(value, i as u64);
+    }
+    seq
+}
+
+fn compare<T: Clone + PartialEq + std::fmt::Debug + serde::Serialize>(
+    b: &mut Bencher,
+    left: &[T],
+    right: &[T],
+    algorithm: ComparisonAlgorithm,
+) {
+    let left = sequence(left.iter().cloned());
+    let right = sequence(right.iter().cloned());
+    let comparator = TemporalComparator::new(1, left.len().max(right.len()));
+    // PerIteration keeps every reset outside the timer and before its own comparison.
+    b.iter_batched(
+        || comparator.clear_cache(),
+        |()| {
+            comparator
+                .compare(black_box(&left), black_box(&right), algorithm)
+                .unwrap()
+        },
+        BatchSize::PerIteration,
+    );
+}
 
 fn generate_sequence(len: usize, pattern: &str) -> Vec<f64> {
     match pattern {
@@ -33,11 +58,16 @@ fn generate_sequence(len: usize, pattern: &str) -> Vec<f64> {
 }
 
 fn generate_similar_sequence(base: &[f64], similarity: f64) -> Vec<f64> {
+    // DTW charges for unequal elements, regardless of the size of the difference.
+    let matches = (base.len() as f64 * similarity).round() as usize;
     base.iter()
         .enumerate()
         .map(|(i, &x)| {
-            let noise = ((i as f64 * 31.0) % 1.0 - 0.5) * 2.0;
-            x + noise * (1.0 - similarity)
+            if i * 31 % base.len() < matches {
+                x
+            } else {
+                x + 0.25
+            }
         })
         .collect()
 }
@@ -65,29 +95,34 @@ fn bench_dtw_various_sizes(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("linear", size), size, |b, &size| {
             let seq1 = generate_sequence(size, "linear");
             let seq2 = generate_similar_sequence(&seq1, 0.9);
-            b.iter(|| black_box(dtw_distance(black_box(&seq1), black_box(&seq2))));
+            compare(b, &seq1, &seq2, ComparisonAlgorithm::DTW);
         });
 
         // Sine wave sequences
         group.bench_with_input(BenchmarkId::new("sine", size), size, |b, &size| {
             let seq1 = generate_sequence(size, "sine");
             let seq2 = generate_similar_sequence(&seq1, 0.9);
-            b.iter(|| black_box(dtw_distance(black_box(&seq1), black_box(&seq2))));
+            compare(b, &seq1, &seq2, ComparisonAlgorithm::DTW);
         });
 
-        // Random sequences (worst case)
-        group.bench_with_input(BenchmarkId::new("random", size), size, |b, &size| {
-            let seq1 = generate_sequence(size, "random");
-            let seq2 = generate_sequence(size, "random");
-            b.iter(|| black_box(dtw_distance(black_box(&seq1), black_box(&seq2))));
-        });
+        // Reversed pseudo-random sequence
+        group.bench_with_input(
+            BenchmarkId::new("reversed_random", size),
+            size,
+            |b, &size| {
+                let seq1 = generate_sequence(size, "random");
+                let mut seq2 = seq1.clone();
+                seq2.reverse();
+                compare(b, &seq1, &seq2, ComparisonAlgorithm::DTW);
+            },
+        );
     }
 
     group.finish();
 }
 
 fn bench_dtw_similarity_variations(c: &mut Criterion) {
-    let mut group = c.benchmark_group("dtw_similarity");
+    let mut group = c.benchmark_group("dtw_equal_fraction");
 
     let base_seq = generate_sequence(100, "sine");
 
@@ -97,7 +132,7 @@ fn bench_dtw_similarity_variations(c: &mut Criterion) {
             similarity,
             |b, &sim| {
                 let seq2 = generate_similar_sequence(&base_seq, sim);
-                b.iter(|| black_box(dtw_distance(black_box(&base_seq), black_box(&seq2))));
+                compare(b, &base_seq, &seq2, ComparisonAlgorithm::DTW);
             },
         );
     }
@@ -117,29 +152,19 @@ fn bench_lcs_various_sizes(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("identical", size), size, |b, &size| {
             let seq = generate_string_sequence(size, 26);
-            b.iter(|| black_box(longest_common_subsequence(black_box(&seq), black_box(&seq))));
+            compare(b, &seq, &seq, ComparisonAlgorithm::LCS);
         });
 
         group.bench_with_input(BenchmarkId::new("similar", size), size, |b, &size| {
             let seq1 = generate_string_sequence(size, 26);
             let seq2 = generate_string_sequence(size + 10, 26);
-            b.iter(|| {
-                black_box(longest_common_subsequence(
-                    black_box(&seq1),
-                    black_box(&seq2),
-                ))
-            });
+            compare(b, &seq1, &seq2, ComparisonAlgorithm::LCS);
         });
 
-        group.bench_with_input(BenchmarkId::new("different", size), size, |b, &size| {
+        group.bench_with_input(BenchmarkId::new("disjoint", size), size, |b, &size| {
             let seq1 = generate_string_sequence(size, 4);
-            let seq2 = generate_string_sequence(size, 4);
-            b.iter(|| {
-                black_box(longest_common_subsequence(
-                    black_box(&seq1),
-                    black_box(&seq2),
-                ))
-            });
+            let seq2: Vec<_> = seq1.iter().map(char::to_ascii_uppercase).collect();
+            compare(b, &seq1, &seq2, ComparisonAlgorithm::LCS);
         });
     }
 
@@ -162,7 +187,7 @@ fn bench_edit_distance_various_sizes(c: &mut Criterion) {
             |b, &size| {
                 let seq1 = generate_string_sequence(size, 4);
                 let seq2 = generate_string_sequence(size + 5, 4);
-                b.iter(|| black_box(edit_distance(black_box(&seq1), black_box(&seq2))));
+                compare(b, &seq1, &seq2, ComparisonAlgorithm::EditDistance);
             },
         );
 
@@ -172,7 +197,7 @@ fn bench_edit_distance_various_sizes(c: &mut Criterion) {
             |b, &size| {
                 let seq1 = generate_string_sequence(size, 26);
                 let seq2 = generate_string_sequence(size + 5, 26);
-                b.iter(|| black_box(edit_distance(black_box(&seq1), black_box(&seq2))));
+                compare(b, &seq1, &seq2, ComparisonAlgorithm::EditDistance);
             },
         );
     }
@@ -191,7 +216,7 @@ fn bench_edit_distance_operations(c: &mut Criterion) {
         for i in (0..20).rev() {
             modified.insert(i * 5, 'X');
         }
-        b.iter(|| black_box(edit_distance(black_box(&base), black_box(&modified))));
+        compare(b, &base, &modified, ComparisonAlgorithm::EditDistance);
     });
 
     // Deletion heavy
@@ -202,7 +227,7 @@ fn bench_edit_distance_operations(c: &mut Criterion) {
                 modified.remove(modified.len() / 2);
             }
         }
-        b.iter(|| black_box(edit_distance(black_box(&base), black_box(&modified))));
+        compare(b, &base, &modified, ComparisonAlgorithm::EditDistance);
     });
 
     // Substitution heavy
@@ -213,7 +238,7 @@ fn bench_edit_distance_operations(c: &mut Criterion) {
                 modified[i] = 'Z';
             }
         }
-        b.iter(|| black_box(edit_distance(black_box(&base), black_box(&modified))));
+        compare(b, &base, &modified, ComparisonAlgorithm::EditDistance);
     });
 
     group.finish();
@@ -226,91 +251,91 @@ fn bench_edit_distance_operations(c: &mut Criterion) {
 fn bench_cache_scenarios(c: &mut Criterion) {
     let mut group = c.benchmark_group("cache_performance");
 
-    // Cache hit scenario
+    let base = generate_sequence(100, "sine");
+    let left = sequence(base.clone());
+    let right = sequence(generate_similar_sequence(&base, 0.9));
     group.bench_function("cache_hit", |b| {
-        let mut cache = CachedCompare::new(1000);
-        let seq1 = generate_sequence(100, "sine");
-        let seq2 = generate_similar_sequence(&seq1, 0.9);
-
-        // Warm up cache
-        cache.compare_dtw(&seq1, &seq2);
-
-        b.iter(|| black_box(cache.compare_dtw(black_box(&seq1), black_box(&seq2))));
+        let cache = TemporalComparator::new(1000, 100);
+        cache
+            .compare(&left, &right, ComparisonAlgorithm::DTW)
+            .unwrap();
+        b.iter(|| {
+            cache
+                .compare(
+                    black_box(&left),
+                    black_box(&right),
+                    ComparisonAlgorithm::DTW,
+                )
+                .unwrap()
+        });
+        let stats = cache.cache_stats();
+        assert!(stats.hits > 0 && stats.misses == 1);
     });
-
-    // Cache miss scenario
-    group.bench_function("cache_miss", |b| {
-        let mut cache = CachedCompare::new(10);
-        let sequences: Vec<_> = (0..100)
-            .map(|i| generate_sequence(100, if i % 2 == 0 { "sine" } else { "linear" }))
+    group.bench_function("cold_miss", |b| {
+        let cache = TemporalComparator::new(10, 100);
+        b.iter_batched(
+            || cache.clear_cache(),
+            |()| {
+                cache
+                    .compare(&left, &right, ComparisonAlgorithm::DTW)
+                    .unwrap()
+            },
+            BatchSize::PerIteration,
+        );
+        let stats = cache.cache_stats();
+        assert_eq!((stats.hits, stats.misses), (0, 1));
+    });
+    group.bench_function("length_key_eviction", |b| {
+        // Keys depend on lengths and algorithm only. Prime a full 50-entry LRU.
+        let cache = TemporalComparator::new(50, 150);
+        let inputs: Vec<_> = (51..=150)
+            .map(|n| sequence(generate_sequence(n, "sine")))
             .collect();
-
-        let mut idx = 0;
+        for input in &inputs[..50] {
+            cache
+                .compare(&left, input, ComparisonAlgorithm::DTW)
+                .unwrap();
+        }
+        let mut i = 50;
         b.iter(|| {
-            idx = (idx + 1) % sequences.len();
-            let idx2 = (idx + 1) % sequences.len();
-            black_box(cache.compare_dtw(black_box(&sequences[idx]), black_box(&sequences[idx2])))
+            let result = cache
+                .compare(&left, &inputs[i], ComparisonAlgorithm::DTW)
+                .unwrap();
+            i = (i + 1) % inputs.len();
+            result
         });
+        let stats = cache.cache_stats();
+        assert_eq!((stats.hits, stats.size), (0, 50));
+        assert!(stats.misses > 50);
     });
-
-    // Cache eviction scenario
-    group.bench_function("cache_eviction", |b| {
-        let mut cache = CachedCompare::new(50);
-        let sequences: Vec<_> = (0..100).map(|i| generate_sequence(100, "sine")).collect();
-
-        let mut idx = 0;
-        b.iter(|| {
-            idx = (idx + 1) % sequences.len();
-            let idx2 = (idx + 1) % sequences.len();
-            black_box(cache.compare_dtw(black_box(&sequences[idx]), black_box(&sequences[idx2])))
-        });
-    });
-
     group.finish();
 }
-
-// ============================================================================
-// Memory Allocation Benchmarks
-// ============================================================================
 
 fn bench_memory_patterns(c: &mut Criterion) {
-    let mut group = c.benchmark_group("memory_allocation");
-
-    // Small allocations
-    group.bench_function("small_sequences", |b| {
-        b.iter(|| {
-            let seq1 = generate_sequence(10, "sine");
-            let seq2 = generate_sequence(10, "linear");
-            black_box(dtw_distance(&seq1, &seq2))
+    let mut group = c.benchmark_group("sequence_allocation_and_dtw");
+    for (name, n, repeats) in [
+        ("small_sequences", 10, 1),
+        ("large_sequences", 1000, 1),
+        ("repeated_allocations", 100, 10),
+    ] {
+        group.bench_function(name, |b| {
+            let comparator = TemporalComparator::new(1, n);
+            b.iter(|| {
+                for _ in 0..repeats {
+                    comparator.clear_cache();
+                    let left = sequence(generate_sequence(n, "sine"));
+                    let right = sequence(generate_sequence(n, "linear"));
+                    black_box(
+                        comparator
+                            .compare(&left, &right, ComparisonAlgorithm::DTW)
+                            .unwrap(),
+                    );
+                }
+            });
         });
-    });
-
-    // Large allocations
-    group.bench_function("large_sequences", |b| {
-        b.iter(|| {
-            let seq1 = generate_sequence(1000, "sine");
-            let seq2 = generate_sequence(1000, "linear");
-            black_box(dtw_distance(&seq1, &seq2))
-        });
-    });
-
-    // Repeated allocations
-    group.bench_function("repeated_allocations", |b| {
-        b.iter(|| {
-            for _ in 0..10 {
-                let seq1 = generate_sequence(100, "sine");
-                let seq2 = generate_sequence(100, "linear");
-                black_box(dtw_distance(&seq1, &seq2));
-            }
-        });
-    });
-
+    }
     group.finish();
 }
-
-// ============================================================================
-// Criterion Configuration
-// ============================================================================
 
 criterion_group! {
     name = dtw_benches;
