@@ -14,7 +14,10 @@
 //! - Iteration speed: >1000 iterations/second
 //! - Safety overhead: <5% performance impact
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{
+    black_box, criterion_group, criterion_main, BatchSize, Bencher, BenchmarkId, Criterion,
+    Throughput,
+};
 use midstreamer_strange_loop::{
     MetaKnowledge, MetaLevel, ModificationRule, SafetyConstraint, StrangeLoop, StrangeLoopConfig,
 };
@@ -96,6 +99,23 @@ fn generate_large_pattern_set(count: usize) -> Vec<String> {
         .collect()
 }
 
+fn learn(learner: &mut StrangeLoop, level: MetaLevel, data: &[String]) -> Vec<MetaKnowledge> {
+    black_box(learner.learn_at_level(black_box(level), black_box(data)))
+        .expect("benchmark learning must succeed")
+}
+
+fn bench_single_learning(b: &mut Bencher<'_>, data: &[String], setup: impl FnMut() -> StrangeLoop) {
+    b.iter_batched(
+        setup,
+        |mut learner| {
+            let patterns = learn(&mut learner, MetaLevel::base(), data);
+            // Keep fixture teardown outside the timed operation as well.
+            (learner, patterns)
+        },
+        BatchSize::PerIteration,
+    );
+}
+
 // ============================================================================
 // Pattern Extraction Benchmarks
 // ============================================================================
@@ -108,13 +128,7 @@ fn bench_pattern_extraction_simple(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("simple_patterns", size), size, |b, &n| {
             let data = generate_pattern_data(n, "simple");
-            let mut strange_loop = StrangeLoop::default();
-
-            b.iter(|| {
-                black_box(
-                    strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)),
-                )
-            });
+            bench_single_learning(b, &data, StrangeLoop::default);
         });
     }
 
@@ -132,13 +146,7 @@ fn bench_pattern_extraction_complexity(c: &mut Criterion) {
             complexity,
             |b, &comp| {
                 let data = generate_pattern_data(size, comp);
-                let mut strange_loop = StrangeLoop::default();
-
-                b.iter(|| {
-                    black_box(
-                        strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)),
-                    )
-                });
+                bench_single_learning(b, &data, StrangeLoop::default);
             },
         );
     }
@@ -152,21 +160,13 @@ fn bench_pattern_extraction_edge_cases(c: &mut Criterion) {
     // All identical patterns
     group.bench_function("all_identical", |b| {
         let data = vec!["identical".to_string(); 1000];
-        let mut strange_loop = StrangeLoop::default();
-
-        b.iter(|| {
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
-        });
+        bench_single_learning(b, &data, StrangeLoop::default);
     });
 
     // All unique patterns
     group.bench_function("all_unique", |b| {
         let data = generate_pattern_data(1000, "random");
-        let mut strange_loop = StrangeLoop::default();
-
-        b.iter(|| {
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
-        });
+        bench_single_learning(b, &data, StrangeLoop::default);
     });
 
     // Large pattern strings
@@ -174,11 +174,7 @@ fn bench_pattern_extraction_edge_cases(c: &mut Criterion) {
         let data: Vec<String> = (0..1000)
             .map(|i| format!("large_pattern_{}_", i).repeat(10))
             .collect();
-        let mut strange_loop = StrangeLoop::default();
-
-        b.iter(|| {
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
-        });
+        bench_single_learning(b, &data, StrangeLoop::default);
     });
 
     group.finish();
@@ -193,16 +189,12 @@ fn bench_recursive_depth_scaling(c: &mut Criterion) {
 
     for depth in [1, 3, 5, 10, 15].iter() {
         group.bench_with_input(BenchmarkId::new("depth", depth), depth, |b, &d| {
-            let mut config = StrangeLoopConfig::default();
-            config.max_meta_depth = d;
-            let mut strange_loop = StrangeLoop::new(config);
             let data = generate_pattern_data(100, "simple");
-
-            b.iter(|| {
-                strange_loop.reset();
-                black_box(
-                    strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)),
-                )
+            bench_single_learning(b, &data, || {
+                StrangeLoop::new(StrangeLoopConfig {
+                    max_meta_depth: d,
+                    ..Default::default()
+                })
             });
         });
     }
@@ -215,40 +207,34 @@ fn bench_recursive_depth_stress(c: &mut Criterion) {
 
     // Deep recursion with simple patterns
     group.bench_function("deep_simple", |b| {
-        let mut config = StrangeLoopConfig::default();
-        config.max_meta_depth = 10;
-        let mut strange_loop = StrangeLoop::new(config);
         let data = generate_pattern_data(50, "simple");
-
-        b.iter(|| {
-            strange_loop.reset();
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
+        bench_single_learning(b, &data, || {
+            StrangeLoop::new(StrangeLoopConfig {
+                max_meta_depth: 10,
+                ..Default::default()
+            })
         });
     });
 
     // Deep recursion with complex patterns
     group.bench_function("deep_complex", |b| {
-        let mut config = StrangeLoopConfig::default();
-        config.max_meta_depth = 10;
-        let mut strange_loop = StrangeLoop::new(config);
         let data = generate_pattern_data(50, "complex");
-
-        b.iter(|| {
-            strange_loop.reset();
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
+        bench_single_learning(b, &data, || {
+            StrangeLoop::new(StrangeLoopConfig {
+                max_meta_depth: 10,
+                ..Default::default()
+            })
         });
     });
 
     // Maximum safe depth
     group.bench_function("max_safe_depth", |b| {
-        let mut config = StrangeLoopConfig::default();
-        config.max_meta_depth = 20;
-        let mut strange_loop = StrangeLoop::new(config);
         let data = generate_pattern_data(30, "simple");
-
-        b.iter(|| {
-            strange_loop.reset();
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
+        bench_single_learning(b, &data, || {
+            StrangeLoop::new(StrangeLoopConfig {
+                max_meta_depth: 20,
+                ..Default::default()
+            })
         });
     });
 
@@ -265,11 +251,7 @@ fn bench_meta_learning_iterations(c: &mut Criterion) {
     // Single iteration
     group.bench_function("single_iteration", |b| {
         let data = generate_pattern_data(100, "medium");
-        let mut strange_loop = StrangeLoop::default();
-
-        b.iter(|| {
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
-        });
+        bench_single_learning(b, &data, StrangeLoop::default);
     });
 
     // Multiple iterations (batch)
@@ -285,11 +267,7 @@ fn bench_meta_learning_iterations(c: &mut Criterion) {
                 b.iter(|| {
                     let mut strange_loop = StrangeLoop::default();
                     for _ in 0..n {
-                        black_box(
-                            strange_loop
-                                .learn_at_level(black_box(MetaLevel::base()), black_box(&data)),
-                        )
-                        .ok();
+                        learn(&mut strange_loop, MetaLevel::base(), &data);
                     }
                 });
             },
@@ -305,16 +283,7 @@ fn bench_iteration_throughput(c: &mut Criterion) {
     // Measure iterations per second
     group.bench_function("iterations_per_second", |b| {
         let data = generate_pattern_data(100, "simple");
-        let mut strange_loop = StrangeLoop::default();
-        let mut count = 0u64;
-
-        b.iter(|| {
-            strange_loop
-                .learn_at_level(black_box(MetaLevel::base()), black_box(&data))
-                .ok();
-            count += 1;
-            black_box(count)
-        });
+        bench_single_learning(b, &data, StrangeLoop::default);
     });
 
     // Parallel meta-learning simulation
@@ -325,10 +294,7 @@ fn bench_iteration_throughput(c: &mut Criterion) {
             // Simulate parallel learning at different levels
             let mut strange_loop = StrangeLoop::default();
             for level in 0..3 {
-                black_box(
-                    strange_loop.learn_at_level(black_box(MetaLevel(level)), black_box(&data)),
-                )
-                .ok();
+                learn(&mut strange_loop, MetaLevel(level), &data);
             }
         });
     });
@@ -340,88 +306,59 @@ fn bench_iteration_throughput(c: &mut Criterion) {
 // Self-Modification Safety Check Benchmarks
 // ============================================================================
 
+fn bench_rule_registration(b: &mut Bencher, check_enabled: bool, additional_constraints: usize) {
+    b.iter_batched(
+        || {
+            // Isolated synthetic fixture only: no rule action is executed.
+            let mut learner = StrangeLoop::new(StrangeLoopConfig {
+                enable_self_modification: true,
+                safety_check_enabled: check_enabled,
+                ..Default::default()
+            });
+            for i in 0..additional_constraints {
+                learner.add_safety_constraint(SafetyConstraint::new(
+                    format!("constraint_{i}"),
+                    format!("G(safe_{i})"),
+                ));
+            }
+            let rule = ModificationRule::new("fixture", "fixture_trigger", "fixture_action");
+            (learner, rule)
+        },
+        |(mut learner, rule)| {
+            learner.apply_modification(black_box(rule)).unwrap();
+            black_box(learner)
+        },
+        BatchSize::LargeInput,
+    );
+}
+
 fn bench_safety_check_overhead(c: &mut Criterion) {
-    let mut group = c.benchmark_group("safety_check_overhead");
+    let mut group = c.benchmark_group("rule_registration_check_flag");
 
-    // Learning without safety checks
-    group.bench_function("no_safety_checks", |b| {
-        let mut config = StrangeLoopConfig::default();
-        config.safety_check_enabled = false;
-        let mut strange_loop = StrangeLoop::new(config);
-        let data = generate_pattern_data(100, "medium");
-
-        b.iter(|| {
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
-        });
+    // Equivalent fresh fixtures: only the local check configuration differs.
+    // The implementation is a simplified scan, not formal safety verification.
+    group.bench_function("off_default_plus_ten", |b| {
+        bench_rule_registration(b, false, 10);
     });
-
-    // Learning with safety checks
-    group.bench_function("with_safety_checks", |b| {
-        let mut config = StrangeLoopConfig::default();
-        config.safety_check_enabled = true;
-        let mut strange_loop = StrangeLoop::new(config);
-        let data = generate_pattern_data(100, "medium");
-
-        b.iter(|| {
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
-        });
+    group.bench_function("on_default_plus_ten", |b| {
+        bench_rule_registration(b, true, 10);
     });
-
-    // Compare overhead percentage
-    group.bench_function("safety_overhead_ratio", |b| {
-        let data = generate_pattern_data(100, "medium");
-
-        b.iter(|| {
-            // With safety
-            let mut config_safe = StrangeLoopConfig::default();
-            config_safe.safety_check_enabled = true;
-            let mut safe_loop = StrangeLoop::new(config_safe);
-
-            let safe_result =
-                black_box(safe_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)));
-
-            black_box(safe_result)
-        });
+    group.bench_function("on_default_constraints", |b| {
+        bench_rule_registration(b, true, 0);
     });
-
     group.finish();
 }
 
 fn bench_safety_constraint_validation(c: &mut Criterion) {
-    let mut group = c.benchmark_group("safety_constraint_validation");
-
-    // Minimal constraints
-    group.bench_function("minimal_constraints", |b| {
-        let mut strange_loop = StrangeLoop::default();
-        let data = generate_pattern_data(100, "simple");
-
-        b.iter(|| {
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
-        });
+    let mut group = c.benchmark_group("checked_rule_registration");
+    group.bench_function("default_plus_one", |b| {
+        bench_rule_registration(b, true, 1);
     });
-
-    // Multiple constraints
-    group.bench_function("multiple_constraints", |b| {
-        let mut strange_loop = StrangeLoop::default();
-
-        // Add multiple safety constraints
-        for i in 0..10 {
-            strange_loop.add_safety_constraint(SafetyConstraint::new(
-                format!("constraint_{}", i),
-                format!("G(safe_{})", i),
-            ));
-        }
-
-        let data = generate_pattern_data(100, "simple");
-
-        b.iter(|| {
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
-        });
+    group.bench_function("default_plus_twenty", |b| {
+        bench_rule_registration(b, true, 20);
     });
-
     group.finish();
 }
-
 // ============================================================================
 // Rollback Mechanism Benchmarks
 // ============================================================================
@@ -442,7 +379,7 @@ fn bench_rollback_reset(c: &mut Criterion) {
 
         b.iter(|| {
             let mut strange_loop = StrangeLoop::default();
-            strange_loop.learn_at_level(MetaLevel::base(), &data).ok();
+            learn(&mut strange_loop, MetaLevel::base(), &data);
             black_box(strange_loop.reset())
         });
     });
@@ -455,7 +392,7 @@ fn bench_rollback_reset(c: &mut Criterion) {
             let mut config = StrangeLoopConfig::default();
             config.max_meta_depth = 10;
             let mut strange_loop = StrangeLoop::new(config);
-            strange_loop.learn_at_level(MetaLevel::base(), &data).ok();
+            learn(&mut strange_loop, MetaLevel::base(), &data);
             black_box(strange_loop.reset())
         });
     });
@@ -474,7 +411,7 @@ fn bench_rollback_state_recovery(c: &mut Criterion) {
             let mut strange_loop = StrangeLoop::default();
 
             // Learn
-            strange_loop.learn_at_level(MetaLevel::base(), &data).ok();
+            learn(&mut strange_loop, MetaLevel::base(), &data);
 
             // Get state (simulated save)
             let summary = black_box(strange_loop.get_summary());
@@ -503,7 +440,7 @@ fn bench_validation_overhead(c: &mut Criterion) {
     group.bench_function("get_knowledge_at_level", |b| {
         let mut strange_loop = StrangeLoop::default();
         let data = generate_pattern_data(1000, "medium");
-        strange_loop.learn_at_level(MetaLevel::base(), &data).ok();
+        learn(&mut strange_loop, MetaLevel::base(), &data);
 
         b.iter(|| black_box(strange_loop.get_knowledge_at_level(black_box(MetaLevel::base()))));
     });
@@ -515,7 +452,7 @@ fn bench_validation_overhead(c: &mut Criterion) {
 
         // Learn at multiple levels
         for level in 0..3 {
-            strange_loop.learn_at_level(MetaLevel(level), &data).ok();
+            learn(&mut strange_loop, MetaLevel(level), &data);
         }
 
         b.iter(|| black_box(strange_loop.get_all_knowledge()));
@@ -525,7 +462,7 @@ fn bench_validation_overhead(c: &mut Criterion) {
     group.bench_function("get_summary", |b| {
         let mut strange_loop = StrangeLoop::default();
         let data = generate_pattern_data(1000, "complex");
-        strange_loop.learn_at_level(MetaLevel::base(), &data).ok();
+        learn(&mut strange_loop, MetaLevel::base(), &data);
 
         b.iter(|| black_box(strange_loop.get_summary()));
     });
@@ -549,9 +486,8 @@ fn bench_complete_meta_learning_pipeline(c: &mut Criterion) {
             config.safety_check_enabled = true;
             let mut strange_loop = StrangeLoop::new(config);
 
-            // Learn at base level (triggers recursive learning)
-            let result =
-                strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data));
+            // Learn at base level and propagate through all configured levels.
+            let result = learn(&mut strange_loop, MetaLevel::base(), &data);
 
             // Get summary
             let summary = strange_loop.get_summary();
@@ -571,9 +507,7 @@ fn bench_complete_meta_learning_pipeline(c: &mut Criterion) {
 
             // Learn at multiple levels explicitly
             for level in 0..3 {
-                strange_loop
-                    .learn_at_level(black_box(MetaLevel(level)), black_box(&data))
-                    .ok();
+                learn(&mut strange_loop, MetaLevel(level), &data);
             }
 
             black_box(strange_loop.get_summary())
@@ -593,11 +527,7 @@ fn bench_memory_efficiency(c: &mut Criterion) {
     // Large pattern sets
     group.bench_function("large_pattern_set", |b| {
         let data = generate_large_pattern_set(5000);
-        let mut strange_loop = StrangeLoop::default();
-
-        b.iter(|| {
-            black_box(strange_loop.learn_at_level(black_box(MetaLevel::base()), black_box(&data)))
-        });
+        bench_single_learning(b, &data, StrangeLoop::default);
     });
 
     // Repeated learning cycles
@@ -608,9 +538,7 @@ fn bench_memory_efficiency(c: &mut Criterion) {
             let mut strange_loop = StrangeLoop::default();
 
             for _ in 0..10 {
-                strange_loop
-                    .learn_at_level(black_box(MetaLevel::base()), black_box(&data))
-                    .ok();
+                learn(&mut strange_loop, MetaLevel::base(), &data);
             }
 
             black_box(strange_loop.get_summary())

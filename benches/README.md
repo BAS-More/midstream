@@ -4,177 +4,122 @@ Comprehensive performance benchmarks for all 6 crates in the Midstream workspace
 
 ## 📊 Quick Start
 
-### Run All Benchmarks
+### Run the workspace
+
+The main-branch job runs both Rust’s built-in harness and the nine named
+Criterion targets. Only Criterion accepts the bencher output flag. Bash
+propagates a failed Cargo command through `tee`.
+
 ```bash
-./scripts/run_benchmarks.sh
+set -eo pipefail
+cargo bench --workspace --all-features --locked -j 1 --lib --bins
+cargo bench --workspace --all-features --locked -j 1 --bench '*' -- --output-format bencher | tee benchmark-results.txt
 ```
 
-### Run Individual Benchmarks
+For one execution of each updated case, without collecting timings, run
+
 ```bash
-# Temporal Compare (DTW, LCS, Edit Distance)
-cargo bench --bench temporal_bench
-
-# Nanosecond Scheduler
-cargo bench --bench scheduler_bench
-
-# Temporal Attractor Studio
-cargo bench --bench attractor_bench
-
-# Temporal Neural Solver
-cargo bench --bench solver_bench
-
-# Strange Loop (Meta-Learning)
-cargo bench --bench meta_bench
-
-# QUIC Multistream
-cargo bench --bench quic_bench
+cargo bench -p midstream --all-features --locked -j 1 \
+  --bench temporal_bench --bench scheduler_bench --bench attractor_bench \
+  --bench solver_bench --bench lean_agentic_bench --bench meta_bench -- --test
 ```
 
-### Compare Branches
-```bash
-./scripts/benchmark_comparison.sh main feature-branch
-```
+The Lean suite needs the opt-in `lean-agentic` feature. For an individual
+suite, use `cargo bench -p midstream --all-features --locked -j 1 --bench solver_bench`
+and substitute the target name.
 
-## 📁 Benchmark Files
+## Measurement changes
 
-### 1. `temporal_bench.rs` - Temporal Compare Benchmarks
+[ADR 0005](../docs/adr/0005-deduplicate-lean-agentic.md) defines the workspace
+crates as the public API. Compare timings only for equivalent workloads.
+Start fresh baselines for the renamed cases below. Older target checkmarks
+in this guide are historical claims, not measured results for these cases.
 
-**Coverage:**
-- DTW (Dynamic Time Warping) performance
-- LCS (Longest Common Subsequence) algorithms
-- Edit distance calculations
-- Cache hit/miss scenarios
-- Memory allocation patterns
+### 1. `temporal_bench.rs`
 
-**Performance Targets:**
-- DTW n=100: <10ms ✓
-- LCS n=100: <5ms ✓
-- Edit distance n=100: <3ms ✓
-- Cache hit: <1μs ✓
+- DTW, LCS and edit distance call `TemporalComparator::compare` with timestamped
+  sequences. Cache resets occur outside each timed comparison. DTW uses
+  equality cost. `dtw_equal_fraction` varies matching positions from 50% to
+  99%. `reversed_random` and LCS `disjoint` use distinct inputs.
+- `cache_performance/cache_hit` primes one pair. `cold_miss` starts empty.
+  `length_key_eviction` cycles 100 lengths through 50 slots because comparison
+  keys contain only the two lengths and algorithm. Each case checks the
+  observed counters. `sequence_allocation_and_dtw` includes cache clearing,
+  input generation and timestamped allocation, including ten repeats.
 
-**Test Scenarios:**
-```
-dtw_performance/        # DTW across various sizes (10-1000)
-dtw_similarity/         # Similarity variations (50%-99%)
-lcs_performance/        # LCS with identical/similar/different sequences
-edit_distance_ops/      # Insertions, deletions, substitutions
-cache_scenarios/        # Cache hits, misses, eviction
-memory_allocation/      # Small, large, repeated allocations
-```
+### 2. `scheduler_bench.rs`
 
-**Lines:** ~450
+- `enqueue` and `enqueue_priority` time numeric payloads on fresh queues
+  constructed outside the timer. Normal maps to Medium. `enqueue_and_execute`
+  includes enqueue, dequeue and actual callback execution.
+- `priority_queue/push_100` and `mixed_100` bound queue growth per iteration.
+  `pop_operations` still fills and executes 100 tasks. Throughput runs
+  10–1,000 tasks. Statistics read aggregate counters after completed work.
+- `shared_scheduler` and `shared_contention` use the scheduler’s own locking.
+  The former drains every producer’s tasks. The latter times producers only
+  and checks that all 400 submissions arrived.
 
----
+### 3. `attractor_bench.rs`
 
-### 2. `scheduler_bench.rs` - Nanosecond Scheduler Benchmarks
+- Delay windows populate `PhasePoint` and `Trajectory` for dimensions 2, 3
+  and 5 and delays 1–50. Detection runs on preloaded Lorenz and Rössler
+  trajectories. `analysis_max_lyapunov` and `analyzer_chaos_classification`
+  run the full analyzer and read its maximum exponent or classification.
+- `trajectory_analysis/length_velocity_and_analysis` includes trajectory
+  statistics and classification. `last_point_10_neighbors` selects ten nearest
+  historical points by squared Euclidean distance using nalgebra.
+- The analyzer reports its configured dimension. `trajectory_svd_rank`
+  separately measures numerical rank of centered coordinates with nalgebra
+  at tolerance 1e-8, including planar Hénon data. This replaces correlation
+  dimension estimation. `complete_analysis/embed_rank_analyze` times embedding,
+  rank and full analysis together.
 
-**Coverage:**
-- Schedule operation overhead
-- Task execution latency
-- Priority queue operations
-- Statistics calculation
-- Multi-threaded scheduling
-- Contention scenarios
+### 4. `solver_bench.rs`
 
-**Performance Targets:**
-- Schedule overhead: <100ns ✓
-- Task execution: <1μs ✓
-- Stats calculation: <10μs ✓
+- The published solver exposes Serde formulas and symbolic trace verification.
+  It has no LTL text parser, neural encoder, inference model or trainer.
+  `formula_json_encode`, `formula_json_decode` and
+  `complete_pipeline/json_decode_encode_verify` use the formula’s JSON representation.
+  `symbolic_solver` measures input serialization, loaded verification and
+  loading a fresh trace followed by verification.
+- `trace_verification/complex_late_decision` keeps the until condition viable
+  through the final state. Outcome fixtures assert both satisfaction and
+  rejection. `state_operations/proposition_equality` compares the maps.
+  `globally_full_trace`, `finally_at_75` and `until_at_75` exercise long scans.
 
-**Test Scenarios:**
-```
-schedule_overhead/      # Single, batch, priority scheduling
-schedule_priorities/    # Critical, high, normal, low
-execution_latency/      # Minimal, light, medium, heavy compute
-execution_throughput/   # 10-1000 tasks
-priority_queue/         # Push, pop, mixed operations
-statistics/             # Stats collection with varying history
-multithreaded/          # 1, 2, 4, 8 threads
-contention/             # High/low contention scenarios
-```
+### Lean integration in `lean_agentic_bench.rs`
 
-**Lines:** ~520
-
----
-
-### 3. `attractor_bench.rs` - Temporal Attractor Studio Benchmarks
-
-**Coverage:**
-- Phase space embedding
-- Lyapunov exponent calculation
-- Attractor detection
-- Trajectory analysis
-- Dimension estimation
-- Chaos detection
-
-**Performance Targets:**
-- Phase space n=1000: <20ms ✓
-- Lyapunov calculation: <500ms ✓
-- Attractor detection: <100ms ✓
-
-**Test Scenarios:**
-```
-phase_space_embedding/  # Dimensions 2, 3, 5 with varying delays
-embedding_delays/       # Delays 1-50
-lyapunov_exponent/      # Lorenz, Rössler, periodic signals
-attractor_detection/    # Known attractors, varying sizes
-trajectory_analysis/    # Reconstruction, distances, neighbors
-dimension_estimation/   # Correlation dimension, varying samples
-chaos_detection/        # Chaotic, periodic, random signals
-complete_pipeline/      # Full analysis workflow
-```
-
-**Test Attractors:**
-- Lorenz attractor
-- Rössler attractor
-- Hénon map
-- Periodic signals
-- Random data
-
-**Lines:** ~480
-
----
-
-### 4. `solver_bench.rs` - Temporal Neural Solver Benchmarks
-
-**Coverage:**
-- LTL formula encoding
-- Formula parsing
-- Trace verification
-- State operations
-- Neural network verification
-- Temporal logic operators
-
-**Performance Targets:**
-- Formula encoding: <10ms ✓
-- Verification: <100ms ✓
-- Formula parsing: <5ms ✓
-- State checking: <1μs ✓
-
-**Test Scenarios:**
-```
-formula_encoding/       # Simple, complex, safety, liveness, nested
-formula_parsing/        # Various LTL formula types
-trace_verification/     # Simple/complex formulas, varying trace lengths
-verification_outcomes/  # Satisfying vs violating traces
-state_operations/       # Creation, checking, comparison, trace ops
-neural_verification/    # Encoding, inference, training overhead
-temporal_operators/     # Next, Globally, Finally, Until
-complete_pipeline/      # Parse → Encode → Verify
-```
-
-**LTL Operators:**
-- Next (X)
-- Globally (G)
-- Finally (F)
-- Until (U)
-- Boolean combinations (∧, ∨, →)
-
-**Lines:** ~490
-
----
+- `verified_stream` and `verified_concurrent_sessions` start from prepared
+  systems and sessions with a prior message. Verification stays enabled.
+  The empty-history case requires an invalid proof and verification failure.
+  Concurrent tasks share one system via `Arc` and all joins must succeed.
+- `temporal_comparison` runs cold comparisons and separates `dtw_window_search`
+  from `cached_dtw_window_search` over 5,000 samples in place of stored LCS
+  search. `action_queue` prepares action payloads and queues outside timing.
+  Deadline retrieval uses equal priorities, and priority retrieval varies them.
+- `analyze_embedded` uses complete three-sample windows. `dtw_historical_successor`
+  returns the observed successor of the best matching quantized sine window.
+  `verify_windowed_event` checks eventual conjunction with a 400–600 ms
+  window proposition. The solver has no native bounded-time operator.
+- `meta_learning` uses `StrangeLoop` with fresh state for explicit levels 0–2,
+  repeated patterns, recurring level sequences and ascending/descending
+  learning through level 5. `apply_checked_rule` exercises rule application
+  with safety checks enabled. The crate’s simplified check provides no
+  formal safety guarantee.
 
 ### 5. `meta_bench.rs` - Strange Loop Benchmarks
+
+Each single learning operation starts with a fresh `StrangeLoop`. Criterion
+excludes fixture setup and teardown from those timings, including the depth
+cases. Start a new baseline for these cases. The 10, 100 and 1,000 iteration
+batches each accumulate history on one learner per batch. `repeated_cycles`
+keeps all ten calls together. Any learning error fails the benchmark.
+The synthetic rule-registration cases time the actual apply_modification
+operation on fresh equivalent fixtures, comparing the configured check flag
+and added constraints. Fixture setup is excluded; no rule action executes.
+The existing check is a simplified scan that always permits these fixtures,
+not a proof of safety. Compare the two flag timings separately; no ratio is
+reported by the benchmark. Start fresh baselines for these renamed cases.
 
 **Coverage:**
 - Meta-learning iterations
@@ -243,7 +188,10 @@ error_scenarios/        # Timeout, disconnect, recovery
 
 ---
 
-## 🎯 Performance Summary
+## Historical performance targets
+
+The status column predates the benchmark changes above. Run the current suites
+to establish baselines before drawing performance conclusions.
 
 | Benchmark | Target | Status |
 |-----------|--------|--------|
@@ -314,7 +262,7 @@ criterion_group! {
 - sample_size: 500-1000
 - measurement_time: 5s
 
-**Slow benchmarks** (neural, integration):
+**Slow benchmarks** (solver, integration):
 - sample_size: 30-50
 - measurement_time: 15s
 
@@ -332,11 +280,11 @@ sudo cpupower frequency-set --governor performance
 ### 2. Baseline Management
 ```bash
 # Create baseline
-cargo bench -- --save-baseline main
+cargo bench --workspace --all-features --locked -j 1 --bench '*' -- --save-baseline main
 
 # Compare with baseline
 git checkout feature-branch
-cargo bench -- --baseline main
+cargo bench --workspace --all-features --locked -j 1 --bench '*' -- --baseline main
 ```
 
 ### 3. Statistical Validity
@@ -375,35 +323,8 @@ Criterion automatically detects performance regressions:
 - 🟡 Yellow: Within noise threshold
 - 🔴 Red: Performance regressed
 
-## 🔄 CI/CD Integration
-
-### GitHub Actions
-
-```yaml
-- name: Run benchmarks
-  run: ./scripts/run_benchmarks.sh
-
-- name: Upload benchmark results
-  uses: actions/upload-artifact@v3
-  with:
-    name: benchmark-results
-    path: target/criterion/
-```
-
 ## 📚 Resources
 
 - [Criterion.rs Documentation](https://bheisler.github.io/criterion.rs/book/)
 - [Rust Performance Book](https://nnethercote.github.io/perf-book/)
 - [Benchmark Guide](../docs/BENCHMARK_GUIDE.md)
-
-## 🎯 Total Coverage
-
-- **Total benchmark files**: 6
-- **Total benchmark groups**: 45+
-- **Total test scenarios**: 150+
-- **Total lines of benchmark code**: ~2,860
-- **Performance targets tracked**: 18
-
----
-
-**All benchmarks are production-ready with realistic data, comprehensive coverage, and clear performance targets.**

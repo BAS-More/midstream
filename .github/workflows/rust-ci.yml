@@ -205,7 +205,7 @@ jobs:
   benchmark:
     name: Performance Benchmarks
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
 
     steps:
       - uses: actions/checkout@v4
@@ -218,8 +218,18 @@ jobs:
         with:
           shared-key: "bench"
 
+      - name: Smoke-test every workspace benchmark on PRs
+        if: github.event_name == 'pull_request'
+        run: cargo bench --workspace --all-features --locked -j 1 -- --test
+
       - name: Run benchmarks
-        run: cargo bench --workspace --all-features -- --output-format bencher | tee benchmark-results.txt
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -eo pipefail
+          # The built-in libtest harness rejects Criterion's --output-format.
+          cargo bench --workspace --all-features --locked -j 1 --lib --bins
+          cargo bench --workspace --all-features --locked -j 1 --bench '*' -- --output-format bencher | tee benchmark-results.txt
 
       - name: Store benchmark results
         uses: benchmark-action/github-action-benchmark@v1
@@ -321,14 +331,15 @@ jobs:
       - test
       - build-crates
       - wasm
+      - benchmark
       - docs
       - security
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs
         run: |
-          if [[ "${{ contains(needs.*.result, 'failure') }}" == "true" ]]; then
-            echo "One or more jobs failed"
+          if [[ "${{ contains(needs.*.result, 'failure') }}" == "true" || "${{ contains(needs.*.result, 'cancelled') }}" == "true" ]]; then
+            echo "One or more jobs failed or were cancelled"
             exit 1
           fi
           echo "All CI jobs passed!"
