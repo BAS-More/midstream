@@ -114,8 +114,12 @@ excludes fixture setup and teardown from those timings, including the depth
 cases. Start a new baseline for these cases. The 10, 100 and 1,000 iteration
 batches each accumulate history on one learner per batch. `repeated_cycles`
 keeps all ten calls together. Any learning error fails the benchmark.
-The safety configuration cases time learning with the specified settings.
-Learning alone does not invoke the self-modification safety check.
+The synthetic rule-registration cases time the actual apply_modification
+operation on fresh equivalent fixtures, comparing the configured check flag
+and added constraints. Fixture setup is excluded; no rule action executes.
+The existing check is a simplified scan that always permits these fixtures,
+not a proof of safety. Compare the two flag timings separately; no ratio is
+reported by the benchmark. Start fresh baselines for these renamed cases.
 
 **Coverage:**
 - Meta-learning iterations
